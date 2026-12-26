@@ -1,0 +1,147 @@
+Transport Route Planning System - Report
+
+
+1. Purpose
+
+A logistics company has a limited number of vehicles in several depots, and many
+clients ask for transport at the same time. The system must never give the same
+vehicle to two clients, must release vehicles that were reserved but not
+confirmed in time, and must report the revenue of each depot.
+
+
+2. Architecture
+
+The application is a client-server system written in Java. Communication uses
+TCP sockets on port 5000 and text messages, one per line. The server keeps the
+working data in memory and saves records to text files.
+
+- Order.java: order, contract and cancellation data
+- TransportService.java: vehicle stock, reservation, confirmation, audit, records
+- Server.java: connections, thread pool, periodic audit, shutdown
+- Client.java: simulates C clients, each on its own thread
+- test.sh: runs the tests with a 5 s and a 10 s audit interval
+
+The test data has 3 depots, 3 vehicle types, 4 destinations and 5 vehicles of
+each type in each depot. Costs, maximum loads and distances are constants in
+TransportService.java.
+
+
+3. Order workflow
+
+The client sends a REQUEST with its id, departure depot, destination, vehicle
+type, cargo weight and transport date.
+
+The server accepts it if a vehicle of that type is available in that depot and
+the weight does not exceed the maximum load. The stock decreases by 1, the order
+gets the status RESERVED and a timestamp, and the client receives the order id
+and the transport value (distance x cost per km). This answer stands for the
+proforma invoice.
+
+If the client sends CONFIRM within T_signing, the order becomes CONFIRMED and a
+contract is created. Otherwise it becomes CANCELLED and the vehicle returns to
+the stock. This is done by the next audit, or earlier if a late confirmation
+arrives.
+
+A client sends one request every 3 seconds, with random depot, destination,
+vehicle type and weight. The transport date is the current day. The client
+confirms about half of its reservations, so the others expire.
+
+
+4. Persistence
+
+- trips.txt: one line when an order is reserved and one line for every change of
+  status, so the last line of an order shows its current status
+- contracts.txt: contract id, order id, date and transport value
+- cancellations.txt: cancellation id, order id, date and penalty amount
+- audit_5s.txt or audit_10s.txt: the audit reports
+
+Writing to the three record files is done by a synchronized method, so two
+threads cannot write at the same time. The record files are deleted when the
+server starts.
+
+
+5. Synchronization
+
+Each pair (depot, vehicle type) has its own Stock object, which holds the number
+of available vehicles and the list of orders. There is also one ReadWriteLock,
+used between confirmations and the audit.
+
+- reserve locks only the Stock object. Checking the stock, decreasing it and
+  adding the order happen as one atomic step.
+- confirm takes the read lock and then locks the Stock object. Several
+  confirmations can hold the read lock at the same time.
+- audit takes the write lock and then locks the Stock objects one at a time.
+
+As a result, the audit never runs at the same time as a confirmation. New
+reservations can continue during the audit. They wait only if the audit is
+checking the same Stock object at that moment.
+
+These locks cannot cause a deadlock between them: the audit lock is always taken
+before a Stock lock, and no thread holds two Stock locks at once.
+
+Order, contract and cancellation ids come from AtomicInteger. Shared collections
+are ConcurrentHashMap and ConcurrentLinkedQueue.
+
+The records are written while the Stock lock is held. This keeps the lines of an
+order in the correct order, but other requests for the same Stock object wait
+for the disk.
+
+
+6. Thread pool and futures
+
+The server creates a fixed pool with P threads. Each client connection has a
+separate thread that only reads messages. Reservations and confirmations are
+processed in the pool.
+
+- CompletableFuture.supplyAsync submits each message to the pool
+- exceptionally turns an invalid message into an ERROR answer
+- thenAccept sends the answer to the client and records the response time
+
+The periodic audit runs on its own scheduled thread, so it does not use one of
+the P threads. The reservations that it releases are therefore handled outside
+the pool.
+
+
+7. Audit and shutdown
+
+At each run the audit cancels the expired reservations, checks that available +
+reserved + confirmed equals the initial stock, computes the revenue of each
+depot from the confirmed orders and appends the time, the revenues and the
+unconfirmed orders to the audit file.
+
+After the configured run time the server stops accepting connections, waits for
+the pool to finish, runs a final audit, sends SHUTDOWN to the clients and prints
+the statistics.
+
+
+8. Performance analysis
+
+Test setup: 10 clients, 30 s per run, T_signing = 4 s. The response time is
+measured on the server, from reading a message to sending the answer.
+
+- audit 5 s,  P = 2: 124 requests, 13.78 ms, 4.13 requests/s
+- audit 5 s,  P = 4: 123 requests,  9.79 ms, 4.10 requests/s
+- audit 5 s,  P = 8: 125 requests, 13.10 ms, 4.17 requests/s
+- audit 10 s, P = 2: 124 requests, 11.85 ms, 4.13 requests/s
+- audit 10 s, P = 4: 123 requests, 18.36 ms, 4.10 requests/s
+- audit 10 s, P = 8: 129 requests, 23.24 ms, 4.30 requests/s
+
+No stock errors were reported in any run.
+
+Throughput is almost the same in all runs because it is limited by the clients:
+each one waits 3 seconds between requests. Average response times are between
+about 10 and 23 ms. The results show no clear effect of P: the fastest run is
+P = 4 for the 5 s audit and P = 2 for the 10 s audit. Each configuration was run
+only once, with random requests, so these differences may be due to chance.
+
+To compare values of P, a heavier load would be needed (many more clients or no
+pause between requests) and several runs for each configuration.
+
+
+9. Limitations
+
+- The server does not reload the records after a restart.
+- The penalty amount is 0, because the requirements give no rule for it.
+- Confirmed vehicles stay occupied until the server stops.
+- The transport date is stored but does not affect availability.
+- T_signing is a few seconds in tests, instead of hours.
